@@ -19,7 +19,8 @@ All contracts live in `Larik.Data` (`net10.0`, zero package references, no WinUI
 
 | Type | Purpose |
 |---|---|
-| `IDatabaseProvider` | Identity (`Id`, `DisplayName`, `Dialect`), settings, `CreateConnection`, `EditorLanguage`, `DescribeEndpoint`, `DescribeIdentity`. |
+| `IDatabaseProvider` | Identity (`Id`, `DisplayName`, `Dialect`), settings, `CreateConnection`, `EditorLanguage`, `DescribeEndpoint`, `DescribeIdentity`, `DescribeSecurityWarning`, `ReadOnlyPolicy`, plus optional `ClassifyConnectionFailure`, `CanChangePassword`, and `ChangePasswordAsync`. |
+| `ConnectionFailureKind` | Provider-classified failure category (`Unknown`, `Unreachable`, `AuthenticationFailed`, `PasswordExpired`, `PasswordMustChange`, `AccountLocked`, `PasswordPolicy`) so the host can react to expired passwords without inspecting provider exception types. |
 | `IDatabaseConnection` | One session: `OpenAsync`/`CloseAsync`, `State`, `ServerVersion`, `GetDatabasesAsync`, `GetDatabaseDetailsAsync` (optional; marks databases the login cannot open), `ExecuteAsync`, `ExecuteBatchAsync`, `GetSchemaAsync`, `GetRoutinesAsync` (optional; procedures), `EstimateRowCountAsync` (optional; reference-preview size hint), `GetCurrentDatabaseAsync` (optional; reports a `USE` to the shell), plus optional transaction state/commit/rollback. |
 | `ConnectionProfile` | Saved non-secret values keyed by `ProviderSetting.Key`; `Get`/`GetInt`/`GetBool`. |
 | `ProviderSetting` | Declarative connection-dialog field (`Text`, `Password`, `Number`, `Boolean`, `File`, `IsAdvanced`). A `File` field is an editable path with a Browse… action; `FileExtensions` seeds the picker's filter. |

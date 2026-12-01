@@ -102,6 +102,125 @@ public sealed class SqlServerProvider : IDatabaseProvider
 
     public IDatabaseConnection CreateConnection(ConnectionProfile profile) => new SqlServerConnection(profile);
 
+    public ConnectionFailureKind ClassifyConnectionFailure(Exception exception)
+    {
+        var sqlException = FindSqlException(exception);
+        if (sqlException is null)
+        {
+            return ConnectionFailureKind.Unknown;
+        }
+
+        var best = ClassifySqlErrorNumber(sqlException.Number);
+        foreach (SqlError error in sqlException.Errors)
+        {
+            var candidate = ClassifySqlErrorNumber(error.Number);
+            if (FailurePriority(candidate) > FailurePriority(best))
+            {
+                best = candidate;
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>
+    /// Login-packet password change is a SQL-authentication feature; integrated security throws
+    /// inside <see cref="SqlConnection.ChangePassword(string, string)"/>, matching SSMS.
+    /// </summary>
+    public bool CanChangePassword(ConnectionProfile profile) =>
+        !string.IsNullOrWhiteSpace(profile.Get("server"))
+        && !string.IsNullOrWhiteSpace(profile.Get("user"));
+
+    public async Task<string> ChangePasswordAsync(
+        ConnectionProfile profile,
+        string newPassword,
+        CancellationToken cancellationToken = default)
+    {
+        if (!CanChangePassword(profile))
+        {
+            throw new NotSupportedException(
+                "Password change is only supported for SQL Server authentication.");
+        }
+
+        if (string.IsNullOrEmpty(newPassword))
+        {
+            throw new ArgumentException("New password cannot be empty.", nameof(newPassword));
+        }
+
+        if (newPassword.Length > 128)
+        {
+            throw new ArgumentException(
+                "SQL Server passwords cannot exceed 128 characters.",
+                nameof(newPassword));
+        }
+
+        // ChangePassword opens its own short-lived, non-pooled connection and sends old + new
+        // credentials inside LOGIN7, so it works when the password is expired or must be changed.
+        var connectionString = SqlServerConnection.BuildConnectionString(profile, pooling: false);
+        await Task.Run(() => SqlConnection.ChangePassword(connectionString, newPassword), cancellationToken);
+        return "password";
+    }
+
+    private static SqlException? FindSqlException(Exception? exception)
+    {
+        while (exception is not null)
+        {
+            if (exception is SqlException sql)
+            {
+                return sql;
+            }
+
+            if (exception is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                {
+                    if (FindSqlException(inner) is { } found)
+                    {
+                        return found;
+                    }
+                }
+
+                return null;
+            }
+
+            exception = exception.InnerException;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Maps SQL Server engine error numbers (verified against <c>sys.messages</c>) into the
+    /// provider-agnostic failure kinds the host reacts to.
+    /// </summary>
+    internal static ConnectionFailureKind ClassifySqlErrorNumber(int number) => number switch
+    {
+        // 18487: The password of the account has expired.
+        18487 => ConnectionFailureKind.PasswordExpired,
+        // 18488: The password of the account must be changed.
+        18488 => ConnectionFailureKind.PasswordMustChange,
+        // 18486 (login) and 15113 (policy lockout): account currently locked out.
+        18486 or 15113 => ConnectionFailureKind.AccountLocked,
+        // 18462-18468 (login-time password change) and 15114-15120 (password validation): policy failure.
+        >= 18462 and <= 18468 => ConnectionFailureKind.PasswordPolicy,
+        >= 15114 and <= 15120 => ConnectionFailureKind.PasswordPolicy,
+        // 18456: generic login failed; 18470: disabled account; 18471: no permission to change password.
+        18456 or 18470 or 18471 => ConnectionFailureKind.AuthenticationFailed,
+        // Network/transport/timeout errors from SNI and WinSock.
+        -2 or -1 or 2 or 40 or 53 or 258 or 10060 or 10061 or 11001 => ConnectionFailureKind.Unreachable,
+        _ => ConnectionFailureKind.Unknown,
+    };
+
+    private static int FailurePriority(ConnectionFailureKind kind) => kind switch
+    {
+        ConnectionFailureKind.PasswordExpired or ConnectionFailureKind.PasswordMustChange => 5,
+        ConnectionFailureKind.PasswordPolicy => 4,
+        ConnectionFailureKind.AccountLocked => 3,
+        ConnectionFailureKind.AuthenticationFailed => 2,
+        ConnectionFailureKind.Unreachable => 1,
+        _ => 0,
+    };
+
     /// <summary>
     /// Loopback and LocalDB targets never cross a network, so trusting their certificate does not
     /// create a man-in-the-middle surface. Everything else is verified unless the profile opts out.
@@ -894,29 +1013,31 @@ internal sealed class SqlServerConnection : IDatabaseConnection
         }
     }
 
-    private string BuildConnectionString()
+    private string BuildConnectionString() => BuildConnectionString(_profile, pooling: true);
+
+    internal static string BuildConnectionString(ConnectionProfile profile, bool pooling)
     {
         var builder = new SqlConnectionStringBuilder
         {
-            DataSource = ComposeDataSource(),
+            DataSource = ComposeDataSource(profile),
             ApplicationName = "Larik SQL Studio",
-            ConnectTimeout = Math.Max(1, _profile.GetInt("connectTimeout", 8)),
-            Encrypt = _profile.GetBool("encrypt", true),
+            ConnectTimeout = Math.Max(1, profile.GetInt("connectTimeout", 8)),
+            Encrypt = profile.GetBool("encrypt", true),
             // A local target cannot be reached through a network attacker, so the self-signed
             // LocalDB/Express certificate is accepted there. Remote targets verify by default.
             TrustServerCertificate =
-                SqlServerProvider.IsLocalTarget(_profile.Get("server"))
-                || _profile.GetBool("trustServerCertificate", false),
-            Pooling = true,
+                SqlServerProvider.IsLocalTarget(profile.Get("server"))
+                || profile.GetBool("trustServerCertificate", false),
+            Pooling = pooling,
         };
 
-        var database = _profile.Get("database");
+        var database = profile.Get("database");
         if (!string.IsNullOrWhiteSpace(database))
         {
             builder.InitialCatalog = database;
         }
 
-        var user = _profile.Get("user");
+        var user = profile.Get("user");
         if (string.IsNullOrWhiteSpace(user))
         {
             builder.IntegratedSecurity = true;
@@ -924,21 +1045,21 @@ internal sealed class SqlServerConnection : IDatabaseConnection
         else
         {
             builder.UserID = user;
-            builder.Password = _profile.Get("password") ?? string.Empty;
+            builder.Password = profile.Get("password") ?? string.Empty;
         }
 
         return builder.ConnectionString;
     }
 
-    private string ComposeDataSource()
+    private static string ComposeDataSource(ConnectionProfile profile)
     {
-        var server = _profile.Get("server");
+        var server = profile.Get("server");
         if (string.IsNullOrWhiteSpace(server))
         {
             throw new InvalidOperationException("The SQL Server connection needs a server name.");
         }
 
-        var port = _profile.GetInt("port", 0);
+        var port = profile.GetInt("port", 0);
         if (port <= 0)
         {
             return server;

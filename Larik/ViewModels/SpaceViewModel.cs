@@ -39,6 +39,8 @@ public partial class SpaceViewModel : ObservableObject
             OnPropertyChanged(nameof(ConnectedDatabaseText));
             OnPropertyChanged(nameof(ContextBadgeText));
             OnPropertyChanged(nameof(ConnectActionVisibility));
+            OnPropertyChanged(nameof(ConnectActionLabel));
+            OnPropertyChanged(nameof(NeedsPasswordChange));
             OnPropertyChanged(nameof(DisconnectActionVisibility));
             OnPropertyChanged(nameof(DatabasePickerVisibility));
         };
@@ -164,8 +166,12 @@ public partial class SpaceViewModel : ObservableObject
 
     public string ConnectionLine => Connection.StatusLine;
 
-    /// <summary>One action slot in the rail: "Connect" while down, "Disconnect" while up.</summary>
+    /// <summary>One action slot in the rail: "Connect" (or "Change password") while down, "Disconnect" while up.</summary>
     public Visibility ConnectActionVisibility => IsConnected ? Visibility.Collapsed : Visibility.Visible;
+
+    public bool NeedsPasswordChange => Connection.NeedsPasswordChange;
+
+    public string ConnectActionLabel => NeedsPasswordChange ? "Change password" : "Connect";
 
     public Visibility DisconnectActionVisibility => IsConnected ? Visibility.Visible : Visibility.Collapsed;
 
