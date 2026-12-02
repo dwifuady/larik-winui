@@ -43,6 +43,7 @@ public sealed partial class ConnectionViewModel : ObservableObject, IAsyncDispos
     [NotifyPropertyChangedFor(nameof(StatusText))]
     [NotifyPropertyChangedFor(nameof(StatusBrush))]
     [NotifyPropertyChangedFor(nameof(StatusLine))]
+    [NotifyPropertyChangedFor(nameof(NeedsPasswordChange))]
     [NotifyPropertyChangedFor(nameof(ConnectionActionLabel))]
     public partial ConnectionState State { get; set; } = ConnectionState.Disconnected;
 
@@ -52,11 +53,31 @@ public sealed partial class ConnectionViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty]
     public partial string? LastError { get; set; }
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(StatusText))]
+    [NotifyPropertyChangedFor(nameof(StatusLine))]
+    [NotifyPropertyChangedFor(nameof(NeedsPasswordChange))]
+    [NotifyPropertyChangedFor(nameof(ConnectionActionLabel))]
+    public partial ConnectionFailureKind LastFailureKind { get; set; } = ConnectionFailureKind.Unknown;
+
     public bool IsConnected => State == ConnectionState.Connected;
+
+    /// <summary>
+    /// True when the last connection failed specifically because the login's password expired or
+    /// must be changed, and the active provider can replace it without an open session.
+    /// </summary>
+    public bool NeedsPasswordChange =>
+        State == ConnectionState.Faulted
+        && LastFailureKind is ConnectionFailureKind.PasswordExpired or ConnectionFailureKind.PasswordMustChange
+        && Provider?.CanChangePassword(Profile) == true;
 
     public string ConnectionActionLabel => Provider is null
         ? (AddonPolicy.AddonsEnabled ? "Install driver" : "Unavailable")
-        : IsConnected ? "Disconnect" : "Connect";
+        : IsConnected
+            ? "Disconnect"
+            : NeedsPasswordChange
+                ? "Change password"
+                : "Connect";
 
     public string StatusText => Provider is null
         ? (AddonPolicy.AddonsEnabled ? "Driver not installed" : "Not included in this edition")
@@ -64,7 +85,13 @@ public sealed partial class ConnectionViewModel : ObservableObject, IAsyncDispos
         {
             ConnectionState.Connected => "Connected",
             ConnectionState.Connecting => "Connecting…",
-            ConnectionState.Faulted => "Connection failed",
+            ConnectionState.Faulted => LastFailureKind switch
+            {
+                ConnectionFailureKind.PasswordExpired => "Password expired",
+                ConnectionFailureKind.PasswordMustChange => "Password must be changed",
+                ConnectionFailureKind.AccountLocked => "Account locked",
+                _ => "Connection failed",
+            },
             _ => "Disconnected",
         };
 
@@ -98,6 +125,7 @@ public sealed partial class ConnectionViewModel : ObservableObject, IAsyncDispos
 
         State = ConnectionState.Connecting;
         LastError = null;
+        LastFailureKind = ConnectionFailureKind.Unknown;
 
         try
         {
@@ -110,7 +138,17 @@ public sealed partial class ConnectionViewModel : ObservableObject, IAsyncDispos
         {
             AppLog.Error("connection", $"connect failed: {ProviderName} ({ProviderId})", ex);
             LastError = ex.Message;
+            LastFailureKind = Provider.ClassifyConnectionFailure(ex);
             State = ConnectionState.Faulted;
+
+            // Drop the failed session so a subsequent connect (for example after changing an
+            // expired password) builds a fresh connection from the current profile.
+            if (_session is not null)
+            {
+                await _session.DisposeAsync();
+                _session = null;
+            }
+
             throw;
         }
     }
@@ -123,7 +161,59 @@ public sealed partial class ConnectionViewModel : ObservableObject, IAsyncDispos
         }
 
         ServerVersion = null;
+        LastError = null;
+        LastFailureKind = ConnectionFailureKind.Unknown;
         State = ConnectionState.Disconnected;
+    }
+
+    /// <summary>
+    /// Replaces the login's password on the server and updates the in-memory profile under the key
+    /// the provider reports. Caller persists the updated secret to Credential Manager.
+    /// </summary>
+    public async Task ChangePasswordAsync(string newPassword, CancellationToken cancellationToken = default)
+    {
+        if (Provider is null)
+        {
+            throw new InvalidOperationException(
+                $"The '{ProviderId}' driver isn't installed. Install it in Settings > Drivers.");
+        }
+
+        try
+        {
+            var secretKey = await Provider.ChangePasswordAsync(Profile, newPassword, cancellationToken);
+            await ApplyUpdatedSecretAsync(secretKey, newPassword);
+            AppLog.Info("connection", $"password changed: {ProviderName} ({ProviderId})");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("connection", $"password change failed: {ProviderName} ({ProviderId})", ex);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Updates one secret in the profile after an out-of-band change (such as resetting an expired
+    /// password from the Test button in Workspace settings) and clears any stale expired-password state.
+    /// </summary>
+    public async Task ApplyUpdatedSecretAsync(string secretKey, string newSecret)
+    {
+        if (!string.IsNullOrWhiteSpace(secretKey))
+        {
+            Profile.Values[secretKey] = newSecret;
+        }
+
+        if (_session is not null && !IsConnected)
+        {
+            await _session.DisposeAsync();
+            _session = null;
+        }
+
+        if (!IsConnected)
+        {
+            LastError = null;
+            LastFailureKind = ConnectionFailureKind.Unknown;
+            State = ConnectionState.Disconnected;
+        }
     }
 
     public Task<IReadOnlyList<DatabaseInfo>> GetDatabaseDetailsAsync(CancellationToken cancellationToken = default) =>
@@ -171,6 +261,8 @@ public sealed partial class ConnectionViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(Identity));
         OnPropertyChanged(nameof(SecurityWarning));
         OnPropertyChanged(nameof(StatusLine));
+        OnPropertyChanged(nameof(NeedsPasswordChange));
+        OnPropertyChanged(nameof(ConnectionActionLabel));
     }
 
     /// <summary>

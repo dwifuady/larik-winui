@@ -65,6 +65,7 @@ public sealed partial class MainPage : Page
         InitializeComponent();
 
         ViewModel.DriverInstallRequested += ViewModel_DriverInstallRequested;
+        ViewModel.PasswordChangeHandler = ctx => ChangePasswordPrompt.ShowAsync(XamlRoot, ctx);
 
         // The manager owns tab windows; the page only asks it to show, focus or dock one.
         App.Popouts.Attach(ViewModel);
@@ -2476,7 +2477,62 @@ public sealed partial class MainPage : Page
             IsTabStop = false,
         };
 
+        // Inline password reset shown inside the workspace dialog only when Test fails because the
+        // login's password expired or must be changed. WinUI allows one ContentDialog per XamlRoot,
+        // so progressive disclosure in place keeps the draft intact without stacking dialogs.
+        var resetNewPasswordBox = new PasswordBox
+        {
+            PlaceholderText = "Enter new password",
+            PasswordRevealMode = PasswordRevealMode.Peek,
+        };
+        AutomationProperties.SetName(resetNewPasswordBox, "New password");
+
+        var resetConfirmPasswordBox = new PasswordBox
+        {
+            PlaceholderText = "Re-enter new password",
+            PasswordRevealMode = PasswordRevealMode.Peek,
+        };
+        AutomationProperties.SetName(resetConfirmPasswordBox, "Confirm new password");
+
+        var resetPasswordButton = new Button
+        {
+            Content = "Update password",
+            Style = (Style)Application.Current.Resources["AccentButtonStyle"],
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        AutomationProperties.SetName(resetPasswordButton, "Update password");
+
+        var resetPasswordFields = new StackPanel { Spacing = 8 };
+        resetPasswordFields.Children.Add(new TextBlock
+        {
+            Text = "Change expired password",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+        });
+        resetPasswordFields.Children.Add(resetNewPasswordBox);
+        resetPasswordFields.Children.Add(resetConfirmPasswordBox);
+        resetPasswordFields.Children.Add(resetPasswordButton);
+
+        var resetPasswordCard = new Border
+        {
+            Padding = new Thickness(12),
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            Background = ThemeBrush("CardBackgroundFillColorDefaultBrush", StudioColors.Muted),
+            BorderBrush = ThemeBrush("CardStrokeColorDefaultBrush", StudioColors.Muted),
+            Child = resetPasswordFields,
+            Visibility = Visibility.Collapsed,
+        };
+
+        void HideInlinePasswordReset()
+        {
+            resetPasswordCard.Visibility = Visibility.Collapsed;
+            resetNewPasswordBox.Password = string.Empty;
+            resetConfirmPasswordBox.Password = string.Empty;
+        }
+
         var form = new Grid { MinWidth = 360, RowSpacing = 12 };
+        form.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         form.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         form.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         form.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -2487,10 +2543,12 @@ public sealed partial class MainPage : Page
         Grid.SetRow(fieldsScroll, 1);
         Grid.SetRow(securityWarning, 2);
         Grid.SetRow(status, 3);
+        Grid.SetRow(resetPasswordCard, 4);
         form.Children.Add(providerGroup);
         form.Children.Add(fieldsScroll);
         form.Children.Add(securityWarning);
         form.Children.Add(status);
+        form.Children.Add(resetPasswordCard);
 
         if (DatabaseProviderCatalog.LoadErrors.Count > 0)
         {
@@ -2502,7 +2560,7 @@ public sealed partial class MainPage : Page
                 Foreground = dangerBrush,
             };
 
-            Grid.SetRow(loadErrors, 4);
+            Grid.SetRow(loadErrors, 5);
             form.Children.Add(loadErrors);
         }
 
@@ -2885,12 +2943,12 @@ public sealed partial class MainPage : Page
         providerBox.SelectionChanged += (_, _) =>
         {
             status.Text = string.Empty;
+            HideInlinePasswordReset();
             RebuildFields();
         };
 
-        dialog.SecondaryButtonClick += async (_, args) =>
+        async Task RunConnectionTestAsync(string? successPrefix = null)
         {
-            args.Cancel = true;
             status.Foreground = mutedBrush;
             status.Text = "Testing…";
             dialog.IsSecondaryButtonEnabled = false;
@@ -2898,16 +2956,36 @@ public sealed partial class MainPage : Page
             IDatabaseConnection? probe = null;
             try
             {
-                probe = SelectedProvider().CreateConnection(BuildProfile());
+                var provider = SelectedProvider();
+                var profile = BuildProfile();
+                probe = provider.CreateConnection(profile);
                 await probe.OpenAsync();
                 var databases = await probe.GetDatabasesAsync();
+                HideInlinePasswordReset();
                 status.Foreground = successBrush;
-                status.Text = $"Connected · {databases.Count} databases";
+                status.Text = string.IsNullOrWhiteSpace(successPrefix)
+                    ? $"Connected · {databases.Count} databases"
+                    : $"{successPrefix} · Connected · {databases.Count} databases";
             }
             catch (Exception ex)
             {
+                var provider = SelectedProvider();
+                var profile = BuildProfile();
+                var kind = provider.ClassifyConnectionFailure(ex);
+
                 status.Foreground = dangerBrush;
                 status.Text = ex.Message;
+
+                if (kind is ConnectionFailureKind.PasswordExpired or ConnectionFailureKind.PasswordMustChange
+                    && provider.CanChangePassword(profile))
+                {
+                    resetPasswordCard.Visibility = Visibility.Visible;
+                    resetNewPasswordBox.Focus(FocusState.Programmatic);
+                }
+                else
+                {
+                    HideInlinePasswordReset();
+                }
             }
             finally
             {
@@ -2918,8 +2996,97 @@ public sealed partial class MainPage : Page
 
                 dialog.IsSecondaryButtonEnabled = true;
             }
+        }
+
+        resetPasswordButton.Click += async (_, _) =>
+        {
+            var newPassword = resetNewPasswordBox.Password;
+            var confirmPassword = resetConfirmPasswordBox.Password;
+
+            if (string.IsNullOrEmpty(newPassword))
+            {
+                status.Foreground = dangerBrush;
+                status.Text = "Enter a new password.";
+                resetNewPasswordBox.Focus(FocusState.Programmatic);
+                return;
+            }
+
+            if (!string.Equals(newPassword, confirmPassword, StringComparison.Ordinal))
+            {
+                status.Foreground = dangerBrush;
+                status.Text = "Passwords do not match.";
+                resetConfirmPasswordBox.Focus(FocusState.Programmatic);
+                resetConfirmPasswordBox.SelectAll();
+                return;
+            }
+
+            var provider = SelectedProvider();
+            var profile = BuildProfile();
+            resetNewPasswordBox.IsEnabled = false;
+            resetConfirmPasswordBox.IsEnabled = false;
+            resetPasswordButton.IsEnabled = false;
+            dialog.IsSecondaryButtonEnabled = false;
+            status.Foreground = mutedBrush;
+            status.Text = "Updating password…";
+
+            try
+            {
+                var secretKey = await provider.ChangePasswordAsync(profile, newPassword);
+                if (!string.IsNullOrWhiteSpace(secretKey) && inputs.TryGetValue(secretKey, out var secretInput))
+                {
+                    if (secretInput is PasswordBox secretPasswordBox)
+                    {
+                        secretPasswordBox.Password = newPassword;
+                    }
+                    else if (secretInput is TextBox secretTextBox)
+                    {
+                        secretTextBox.Text = newPassword;
+                    }
+                }
+
+                // The server already accepted the new password; if this form is editing the same
+                // endpoint and login, persist it now so cancelling the form never leaves Credential
+                // Manager stuck on the expired password.
+                if (editing is not null
+                    && string.Equals(editing.Connection.ProviderId, provider.Id, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(
+                        provider.DescribeEndpoint(editing.Connection.Profile),
+                        provider.DescribeEndpoint(profile),
+                        StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(
+                        provider.DescribeIdentity(editing.Connection.Profile),
+                        provider.DescribeIdentity(profile),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    await ViewModel.PersistUpdatedSecretAsync(editing, secretKey, newPassword);
+                }
+
+                HideInlinePasswordReset();
+                await RunConnectionTestAsync(successPrefix: "Password updated");
+            }
+            catch (Exception ex)
+            {
+                status.Foreground = dangerBrush;
+                status.Text = ex.Message;
+                resetNewPasswordBox.Focus(FocusState.Programmatic);
+                resetNewPasswordBox.SelectAll();
+            }
+            finally
+            {
+                resetNewPasswordBox.IsEnabled = true;
+                resetConfirmPasswordBox.IsEnabled = true;
+                resetPasswordButton.IsEnabled = true;
+                dialog.IsSecondaryButtonEnabled = true;
+            }
         };
 
+        dialog.SecondaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            await RunConnectionTestAsync();
+        };
+
+        SpaceViewModel? connectAfterClose = null;
         dialog.PrimaryButtonClick += async (_, args) =>
         {
             var provider = SelectedProvider();
@@ -2938,22 +3105,19 @@ public sealed partial class MainPage : Page
             if (creating)
             {
                 // Nothing exists before this point: cancelling or closing the dialog created nothing.
-                var created = ViewModel.CreateSpace(
+                connectAfterClose = ViewModel.CreateSpace(
                     nameBox.Text,
                     selectedColour,
                     selectedIcon,
                     provider.Id,
                     BuildProfile());
-
-                // The dialog closes on this await; the workspace connects in the background.
-                await ViewModel.ConnectSpaceAsync(created);
                 return;
             }
 
             var deferral = args.GetDeferral();
             try
             {
-                var refusal = await ViewModel.ApplyWorkspaceSettingsAsync(
+                var result = await ViewModel.ApplyWorkspaceSettingsAsync(
                     editing!,
                     nameBox.Text,
                     selectedColour,
@@ -2961,12 +3125,16 @@ public sealed partial class MainPage : Page
                     provider.Id,
                     BuildProfile());
 
-                if (refusal is not null)
+                if (result.Refusal is not null)
                 {
                     // Keep the form open so the reason is visible next to the fields, not behind them.
                     args.Cancel = true;
                     status.Foreground = dangerBrush;
-                    status.Text = refusal;
+                    status.Text = result.Refusal;
+                }
+                else if (result.ShouldReconnect)
+                {
+                    connectAfterClose = editing;
                 }
             }
             finally
@@ -2981,6 +3149,14 @@ public sealed partial class MainPage : Page
         if (deleteRequested && editing is not null)
         {
             await ConfirmDeleteWorkspaceAsync(editing, ownerXamlRoot);
+        }
+        else if (connectAfterClose is not null)
+        {
+            // Connect after the workspace dialog closes so any follow-up dialog (such as an
+            // expired-password prompt) opens cleanly on the active XamlRoot.
+            await ViewModel.ConnectSpaceAsync(
+                connectAfterClose,
+                ctx => ChangePasswordPrompt.ShowAsync(ownerXamlRoot, ctx));
         }
     }
 

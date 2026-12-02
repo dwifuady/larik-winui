@@ -83,6 +83,22 @@ public enum ConnectionState
     Faulted,
 }
 
+/// <summary>
+/// Provider-classified reason a connection attempt or password change failed, so the host can
+/// react to actionable conditions (such as an expired password) without inspecting provider
+/// exception types.
+/// </summary>
+public enum ConnectionFailureKind
+{
+    Unknown,
+    Unreachable,
+    AuthenticationFailed,
+    PasswordExpired,
+    PasswordMustChange,
+    AccountLocked,
+    PasswordPolicy,
+}
+
 public sealed class QueryColumn
 {
     public required string Name { get; init; }
@@ -394,6 +410,36 @@ public interface IDatabaseProvider
     /// keeps every provider written before this member existed safe without changes.
     /// </summary>
     IReadOnlyStatementPolicy? ReadOnlyPolicy => null;
+
+    /// <summary>
+    /// Classifies an exception thrown while opening a connection or changing a password, so the
+    /// host can react to actionable failures (for example prompting to replace an expired password)
+    /// without knowing the provider's exception types. Default returns
+    /// <see cref="ConnectionFailureKind.Unknown"/>.
+    /// </summary>
+    ConnectionFailureKind ClassifyConnectionFailure(Exception exception) =>
+        ConnectionFailureKind.Unknown;
+
+    /// <summary>
+    /// True when this provider can replace an expired or must-change password for
+    /// <paramref name="profile"/> without an open session (for example SQL Server's login-packet
+    /// password change for SQL authentication; false for integrated Windows authentication).
+    /// Default returns false, so older providers keep working unchanged.
+    /// </summary>
+    bool CanChangePassword(ConnectionProfile profile) => false;
+
+    /// <summary>
+    /// Replaces the login's password on the server using the credentials currently in
+    /// <paramref name="profile"/>, without requiring an open session. Returns the
+    /// <see cref="ProviderSetting.Key"/> whose value holds the changed password so the host can
+    /// update the saved secret without assuming a key name. Throws on policy violation or server
+    /// rejection. Check <see cref="CanChangePassword"/> first.
+    /// </summary>
+    Task<string> ChangePasswordAsync(
+        ConnectionProfile profile,
+        string newPassword,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("This provider does not support changing passwords.");
 
     IDatabaseConnection CreateConnection(ConnectionProfile profile);
 }

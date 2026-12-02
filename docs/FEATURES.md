@@ -162,6 +162,16 @@ what it deliberately does not do yet. Update it when behaviour changes, and keep
   workspace's advanced settings once after upgrading if it was created before these defaults.
   An unverified remote profile is marked **UNVERIFIED** in the workspace list, with the full warning
   in its tooltip, and the connection form shows the same sentence while you edit it.
+  **Expired password reset at sign-in.** When a SQL Server SQL-authentication login fails to connect
+  because its password has expired (`18487`) or must be changed (`18488`), Larik prompts in place
+  for a new password — matching SSMS's login-packet reset (`SqlConnection.ChangePassword`) without
+  requiring an open session or admin intervention. Policy rejections (`18462`–`18468`, `15114`–`15120`)
+  stay inside the prompt so you can adjust the password; once accepted, the new password replaces
+  the expired secret in Windows Credential Manager and the workspace retries connecting once. If you
+  cancel the prompt, the rail reports **Password expired** / **Password must be changed** with a
+  direct **Change password** action; clicking **Test** in Workspace settings also expands an inline
+  password-change card when the test hits an expired password. Windows authentication profiles never
+  offer the prompt.
   An Arc-style row of **workspace icons** at the bottom of the
   rail shows at most three visible workspaces, the current one tinted in its colour; clicking an
   icon switches workspace. Past three the row is a window that follows the active workspace and

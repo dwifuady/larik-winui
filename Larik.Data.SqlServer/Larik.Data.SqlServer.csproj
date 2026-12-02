@@ -15,4 +15,8 @@
     <ProjectReference Include="..\Larik.Data\Larik.Data.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Larik.Data.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -535,7 +535,7 @@
                                 FontSize="10"
                                 FontWeight="SemiBold"
                                 Foreground="{ThemeResource StudioAccentBrush}"
-                                Text="Connect"
+                                Text="{x:Bind ViewModel.ActiveSpace.ConnectActionLabel, Mode=OneWay}"
                                 Visibility="{x:Bind ViewModel.ActiveSpace.ConnectActionVisibility, Mode=OneWay}" />
                             <TextBlock
                                 FontSize="10"

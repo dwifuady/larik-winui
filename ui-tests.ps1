@@ -1,4 +1,4 @@
-# UI checks for the Larik SQL Studio shell: vertical tabs, spaces, and Tab-accepted snippet completion.
+﻿# UI checks for the Larik SQL Studio shell: vertical tabs, spaces, and Tab-accepted snippet completion.
 # Run from C:\dev\larik-winui\Larik:  powershell -ExecutionPolicy Bypass -File ..\ui-tests.ps1
 #
 # The checks are ONE ordered scenario, not independent tests. They start on the empty onboarding
@@ -345,19 +345,21 @@ function Restore-RailCheckpoint {
     return $meta
 }
 
-function Ensure-ActiveWorkspaceConnected {
-    $disconnect = @((Find-Element 'Disconnect').matches) | Where-Object {
+function Test-HasDisconnectButton {
+    # 'Disconnect' is a substring of 'Disconnected' (the rail/status text), so check the exact Button.
+    $matches = @((Find-Element 'Disconnect').matches) | Where-Object {
         $_.type -eq 'Button' -and $_.name -eq 'Disconnect'
     }
-    if ($disconnect.Count -gt 0) { return }
+    return $matches.Count -gt 0
+}
+
+function Ensure-ActiveWorkspaceConnected {
+    if (Test-HasDisconnectButton) { return }
 
     Click-Element 'ConnectionToggleButton'
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {
-        $ready = @((Find-Element 'Disconnect').matches) | Where-Object {
-            $_.type -eq 'Button' -and $_.name -eq 'Disconnect'
-        }
-        if ($ready.Count -gt 0) { return }
+        if (Test-HasDisconnectButton) { return }
         Start-Sleep -Milliseconds 300
     }
     throw 'the resumed workspace did not connect'
@@ -930,7 +932,7 @@ try {
         Click-Element 'Create & connect'
         Start-Sleep -Seconds 4
 
-        if ((Find-Element 'Disconnect').matchCount -gt 0) {
+        if (Test-HasDisconnectButton) {
             Click-Element 'ConnectionToggleButton'
             Wait-ForText 'Disconnected' 30
         }
@@ -1276,12 +1278,12 @@ try {
         Click-Element 'Not now'
         Start-Sleep -Milliseconds 500
         Assert-True ((Find-Element 'Connect to run queries').matchCount -eq 0) 'the connect prompt stayed open'
-        Assert-True ((Find-Element 'Disconnect').matchCount -eq 0) 'declining connected the workspace'
+        Assert-True (-not (Test-HasDisconnectButton)) 'declining connected the workspace'
         Assert-True ((Find-Element 'Not connected').matchCount -eq 0) 'a disconnected run still wrote an error result'
 
         Click-Element 'ConnectionToggleButton'
         Wait-ForText 'Connected' 15
-        Assert-True ((Find-Element 'Disconnect').matchCount -gt 0) 'toggle did not offer Disconnect'
+        Assert-True (Test-HasDisconnectButton) 'toggle did not offer Disconnect'
         # Databases come from the provider once the connection opens.
         Wait-ForText 'larik_staging' 10
     }
@@ -1851,12 +1853,127 @@ try {
     }
 
     Test-UI 'SQL Server provider connects, lists databases and returns rows' {
+        $localDbState = (& sqllocaldb info MSSQLLocalDB 2>&1 | Out-String)
+        if ($localDbState -notmatch 'State:\s+Running') {
+            & sqllocaldb start MSSQLLocalDB 2>&1 | Out-Null
+            Start-Sleep -Seconds 2
+        }
+
         Click-Element 'ConnectionToggleButton'
         Wait-ForText 'master' 30
         Assert-True ((Find-Element 'Connected').matchCount -gt 0) 'SQL Server did not report Connected'
         Click-Element 'RunButton'
         Wait-ForText 'tempdb' 30
         Assert-True ((Find-Element 'rows returned').matchCount -gt 0) 'query did not report rows'
+    }
+
+    Test-UI 'an expired SQL Server password prompts to change it and connects' {
+        # A SQL login with MUST_CHANGE fails initial sign-in with error 18488. Larik must prompt
+        # for a new password in place, validate mismatches inside the dialog, change it over TDS
+        # without an open session, persist the new secret to Credential Manager, and connect.
+        # Create and drop the login through Larik's own Local SQL Server connection so it always
+        # hits the same (possibly MSIX-virtualized) LocalDB instance without needing external sqlcmd.
+        $login = 'larik_ui_expired'
+        $oldPass = 'InitPass!9876'
+        $newPass = 'NextPass!4321'
+
+        function Set-PasswordField {
+            param($Field, [string]$Value)
+            Invoke-Ui @('click', $Field.selector) | Out-Null
+            Start-Sleep -Milliseconds 150
+            Send-Keys 'ctrl+a'
+            Send-Keys $Value -Literal
+            Start-Sleep -Milliseconds 150
+        }
+
+        Invoke-Ui @('focus', 'Editor') | Out-Null
+        Send-Keys 'ctrl+a'
+        Send-Keys "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '$login') DROP LOGIN [$login]; CREATE LOGIN [$login] WITH PASSWORD = N'$oldPass' MUST_CHANGE, CHECK_EXPIRATION = ON, CHECK_POLICY = ON; SELECT 'larik_login_ready' AS status;" -Literal
+        Start-Sleep -Milliseconds 300
+        Send-Keys 'f5'
+        Wait-ForText 'larik_login_ready' 20
+
+        try {
+            Click-Element 'Switch workspace'
+            Start-Sleep -Milliseconds 500
+            Click-Element 'New workspace'
+            Wait-ForText 'Create & connect' 10
+
+            $name = @((Find-Element 'Workspace name').matches | Where-Object type -eq 'Edit' | Select-Object -First 1)
+            $user = @((Find-Element 'User').matches | Where-Object type -eq 'Edit' | Select-Object -First 1)
+            $password = @((Find-Element 'Password').matches | Where-Object type -eq 'Edit' | Select-Object -First 1)
+            Assert-True ($null -ne $name -and $null -ne $user -and $null -ne $password) 'workspace dialog credential fields missing'
+
+            Invoke-Ui @('set-value', $name.selector, 'Expired Login') | Out-Null
+            Invoke-Ui @('set-value', $user.selector, $login) | Out-Null
+            Set-PasswordField $password $oldPass
+
+            Click-Element 'Create & connect'
+            Wait-ForText 'Update & connect' 20
+            Assert-True ((Find-Element 'Change password').matchCount -gt 0) 'the Change password prompt did not open'
+
+            # Mismatched passwords must keep the dialog open with an inline message.
+            $newBox = @((Find-Element 'New password').matches | Where-Object type -eq 'Edit' | Select-Object -First 1)
+            $confirmBox = @((Find-Element 'Confirm new password').matches | Where-Object type -eq 'Edit' | Select-Object -First 1)
+            Assert-True ($null -ne $newBox -and $null -ne $confirmBox) 'password reset inputs missing'
+
+            Set-PasswordField $newBox $newPass
+            Set-PasswordField $confirmBox 'Mismatch!9999'
+            Click-Element 'Update & connect'
+            Wait-ForText 'Passwords do not match.' 10
+
+            # Matching passwords update the login on the server, save the secret, and connect.
+            $confirmBox = @((Find-Element 'Confirm new password').matches | Where-Object type -eq 'Edit' | Select-Object -First 1)
+            Set-PasswordField $confirmBox $newPass
+            Click-Element 'Update & connect'
+            Wait-ForText 'master' 25
+            Assert-True (Test-HasDisconnectButton) 'workspace did not connect after changing the password'
+
+            # Disconnecting and reconnecting proves the new password replaced the expired one in Credential Manager.
+            Click-Element 'ConnectionToggleButton'
+            Wait-ForText 'Disconnected' 15
+            Click-Element 'ConnectionToggleButton'
+            Wait-ForText 'master' 20
+            Assert-True (Test-HasDisconnectButton) 'reconnecting did not use the persisted new password'
+            Assert-True ((Find-Element 'Update & connect').matchCount -eq 0) 'reconnecting unexpectedly re-prompted for a password change'
+        }
+        finally {
+            # Clean up the dialog if anything failed mid-way, remove the test workspace, return to Local SQL Server, and drop the login.
+            if ((Find-Element 'Cancel').matchCount -gt 0) {
+                Click-Element 'Cancel'
+                Start-Sleep -Milliseconds 500
+            }
+
+            if ((Find-Element 'Workspace Expired Login').matchCount -gt 0 -or (Find-Element 'Expired Login').matchCount -gt 0) {
+                if (Test-HasDisconnectButton) {
+                    Click-Element 'ConnectionToggleButton'
+                    Start-Sleep -Milliseconds 800
+                }
+
+                Open-WorkspaceSettings 'Expired Login'
+                Invoke-Element 'Delete workspace'
+                Wait-ForText 'Delete workspace?' 10
+                Click-Element 'Delete'
+                Start-Sleep -Milliseconds 1200
+                Close-WorkspaceManager
+            }
+
+            Switch-Workspace 'Local SQL Server'
+            if (-not (Test-HasDisconnectButton)) {
+                Click-Element 'ConnectionToggleButton'
+                Wait-ForText 'master' 25
+            }
+
+            try {
+                Invoke-Ui @('focus', 'Editor') | Out-Null
+                Send-Keys 'ctrl+a'
+                Send-Keys "IF EXISTS (SELECT 1 FROM sys.server_principals WHERE name = '$login') DROP LOGIN [$login]; SELECT 'larik_login_dropped' AS status;" -Literal
+                Start-Sleep -Milliseconds 300
+                Send-Keys 'f5'
+                Wait-ForText 'larik_login_dropped' 15
+            }
+            catch { }
+        }
     }
 
     Test-UI 'USE switches the tab, picker and completion to another database' {

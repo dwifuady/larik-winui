@@ -557,6 +557,31 @@ public partial class StudioViewModel : ObservableObject
     /// <summary>A missing driver and the workspace that needs it.</summary>
     public sealed record DriverInstallRequest(string ProviderId, SpaceViewModel Space);
 
+    /// <summary>
+    /// Context handed to the UI when a connection fails because the login's password expired or
+    /// must be changed. The UI prompts for the new password and invokes <see cref="ChangePasswordAsync"/>;
+    /// policy errors throw back into the prompt so the user can fix them in place.
+    /// </summary>
+    public sealed record PasswordChangePromptContext(
+        SpaceViewModel Space,
+        ConnectionFailureKind FailureKind,
+        string? ServerMessage,
+        Func<string, CancellationToken, Task> ChangePasswordAsync);
+
+    /// <summary>
+    /// Outcome of saving workspace settings. <see cref="Refusal"/> keeps the dialog open with the
+    /// reason; <see cref="ShouldReconnect"/> lets the caller reconnect after the dialog closes so
+    /// follow-up prompts (such as an expired-password reset) never collide with the settings dialog.
+    /// </summary>
+    public sealed record WorkspaceSettingsResult(string? Refusal, bool ShouldReconnect);
+
+    /// <summary>
+    /// Shell hook invoked when a connection fails because the login's password expired or must be
+    /// changed. Returns true when the user successfully updated the password so the view model can
+    /// retry connecting once.
+    /// </summary>
+    public Func<PasswordChangePromptContext, Task<bool>>? PasswordChangeHandler { get; set; }
+
     [RelayCommand]
     private async Task ToggleConnectionAsync()
     {
@@ -588,6 +613,10 @@ public partial class StudioViewModel : ObservableObject
             }
 
             await DisconnectSpaceAsync(ActiveSpace);
+        }
+        else if (ActiveSpace.Connection.NeedsPasswordChange && PasswordChangeHandler is not null)
+        {
+            await ChangePasswordAndConnectAsync(ActiveSpace, PasswordChangeHandler);
         }
         else
         {
@@ -1720,10 +1749,10 @@ public partial class StudioViewModel : ObservableObject
     /// <summary>
     /// Saves a workspace as one object: its name, colour and connection (a workspace owns exactly
     /// one connection, so editing one is editing the other). The connection is rebuilt only when it
-    /// actually changed, so renaming never drops a live session; when it did change, the workspace
-    /// on screen reconnects. Returns null on success, or the reason the edit was refused.
+    /// actually changed, so renaming never drops a live session. Returns any refusal (keeping the
+    /// dialog open) and whether the caller should reconnect once the dialog has closed.
     /// </summary>
-    public async Task<string?> ApplyWorkspaceSettingsAsync(
+    public async Task<WorkspaceSettingsResult> ApplyWorkspaceSettingsAsync(
         SpaceViewModel space,
         string name,
         string colorHex,
@@ -1746,12 +1775,16 @@ public partial class StudioViewModel : ObservableObject
         {
             if (space.Tabs.Any(tab => tab.IsRunning))
             {
-                return "Stop the running query before changing the connection.";
+                return new WorkspaceSettingsResult(
+                    "Stop the running query before changing the connection.",
+                    ShouldReconnect: false);
             }
 
             if (space.Tabs.Any(tab => tab.HasOpenTransaction))
             {
-                return "Roll back open transactions before changing the connection.";
+                return new WorkspaceSettingsResult(
+                    "Roll back open transactions before changing the connection.",
+                    ShouldReconnect: false);
             }
 
             // Existing tab sessions belong to the old profile; close them before the profile swaps.
@@ -1781,7 +1814,7 @@ public partial class StudioViewModel : ObservableObject
         {
             // Editing a workspace you are not in must not change what is on screen, so it stays
             // disconnected until it is selected and connected from there.
-            return null;
+            return new WorkspaceSettingsResult(null, ShouldReconnect: false);
         }
 
         if (connectionChanged)
@@ -1790,11 +1823,31 @@ public partial class StudioViewModel : ObservableObject
             OnPropertyChanged(nameof(Snippets));
             OnPropertyChanged(nameof(ActiveLanguage));
 
-            // New connection settings imply using them: the workspace on screen reconnects.
-            await ConnectSpaceAsync(space);
+            // New connection settings imply using them; the caller reconnects after the settings
+            // dialog closes so any follow-up prompt (such as an expired password) can open cleanly.
+            return new WorkspaceSettingsResult(null, ShouldReconnect: true);
         }
 
-        return null;
+        return new WorkspaceSettingsResult(null, ShouldReconnect: false);
+    }
+
+    /// <summary>
+    /// Persists a secret that was already changed on the server from the workspace settings form's
+    /// Test action, so cancelling the form afterwards cannot leave Windows Credential Manager out
+    /// of sync with the server's new password.
+    /// </summary>
+    public async Task PersistUpdatedSecretAsync(SpaceViewModel space, string secretKey, string newSecret)
+    {
+        if (!space.Connection.IsConnected)
+        {
+            foreach (var tab in space.Tabs)
+            {
+                await tab.CloseSessionAsync(CancellationToken.None);
+            }
+        }
+
+        await space.Connection.ApplyUpdatedSecretAsync(secretKey, newSecret);
+        PersistSecrets(space);
     }
 
     /// <summary>
@@ -2020,7 +2073,8 @@ public partial class StudioViewModel : ObservableObject
         TabViewModel tab,
         IReadOnlyList<string> batches,
         bool append = false,
-        Func<SpaceViewModel, Task<bool>>? confirmConnect = null)
+        Func<SpaceViewModel, Task<bool>>? confirmConnect = null,
+        Func<PasswordChangePromptContext, Task<bool>>? passwordChangeHandler = null)
     {
         var space = tab.Space;
 
@@ -2078,7 +2132,7 @@ public partial class StudioViewModel : ObservableObject
                 return;
             }
 
-            await ConnectSpaceAsync(space);
+            await ConnectSpaceAsync(space, passwordChangeHandler);
             if (!space.Connection.IsConnected)
             {
                 // ConnectSpaceAsync already surfaced the failure in the results pane.
@@ -3504,7 +3558,56 @@ public partial class StudioViewModel : ObservableObject
         };
     }
 
-    public async Task ConnectSpaceAsync(SpaceViewModel space)
+    public Task ConnectSpaceAsync(
+        SpaceViewModel space,
+        Func<PasswordChangePromptContext, Task<bool>>? passwordChangeHandler = null) =>
+        ConnectSpaceCoreAsync(space, passwordChangeHandler, allowPasswordChangePrompt: true);
+
+    private async Task ChangePasswordAndConnectAsync(
+        SpaceViewModel space,
+        Func<PasswordChangePromptContext, Task<bool>> handler)
+    {
+        LoadSecrets(space);
+        var context = new PasswordChangePromptContext(
+            space,
+            space.Connection.LastFailureKind,
+            space.Connection.LastError,
+            (newPassword, ct) => ChangeWorkspacePasswordAsync(space, newPassword, ct));
+
+        if (!await handler(context))
+        {
+            return;
+        }
+
+        // One retry after changing the password — never loop if the server still rejects login.
+        await ConnectSpaceCoreAsync(space, passwordChangeHandler: null, allowPasswordChangePrompt: false);
+        if (space.Connection.IsConnected)
+        {
+            StatusText = $"Password updated · {StatusText}";
+        }
+    }
+
+    private async Task ChangeWorkspacePasswordAsync(
+        SpaceViewModel space,
+        string newPassword,
+        CancellationToken cancellationToken)
+    {
+        await space.Connection.ChangePasswordAsync(newPassword, cancellationToken);
+
+        // Close any idle tab sessions so future runs open with the updated password.
+        foreach (var tab in space.Tabs)
+        {
+            await tab.CloseSessionAsync(CancellationToken.None);
+        }
+
+        PersistSecrets(space);
+        ScheduleSave();
+    }
+
+    private async Task ConnectSpaceCoreAsync(
+        SpaceViewModel space,
+        Func<PasswordChangePromptContext, Task<bool>>? passwordChangeHandler,
+        bool allowPasswordChangePrompt)
     {
         IsBusy = true;
         StatusText = $"Connecting to {space.Name}…";
@@ -3562,10 +3665,41 @@ public partial class StudioViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            StatusText = "Connection failed";
+            var handler = allowPasswordChangePrompt && space.Connection.NeedsPasswordChange
+                ? passwordChangeHandler ?? PasswordChangeHandler
+                : null;
+
+            if (handler is not null)
+            {
+                IsBusy = false;
+                var context = new PasswordChangePromptContext(
+                    space,
+                    space.Connection.LastFailureKind,
+                    ex.Message,
+                    (newPassword, ct) => ChangeWorkspacePasswordAsync(space, newPassword, ct));
+
+                if (await handler(context))
+                {
+                    // Retry once after updating the password — never loop if login still fails.
+                    await ConnectSpaceCoreAsync(
+                        space,
+                        passwordChangeHandler: null,
+                        allowPasswordChangePrompt: false);
+
+                    if (space.Connection.IsConnected)
+                    {
+                        StatusText = $"Password updated · {StatusText}";
+                    }
+
+                    return;
+                }
+            }
+
+            var headline = space.Connection.StatusText;
+            StatusText = headline;
             if (ActiveTab is { } tab && ReferenceEquals(space, ActiveSpace))
             {
-                ApplyResults(tab, [QueryResult.Error(ex.Message, TimeSpan.Zero)], append: false, "Connection failed");
+                ApplyResults(tab, [QueryResult.Error(ex.Message, TimeSpan.Zero)], append: false, headline);
             }
         }
         finally
