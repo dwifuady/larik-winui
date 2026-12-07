@@ -1012,6 +1012,57 @@ try {
         Assert-True ($switcher.width -ge 200) "the workspace switcher is only $($switcher.width)px wide"
     }
 
+    Test-UI 'hovering the left edge peeks the hidden sidebar as an overlay' {
+        $dockedEditor = @((Find-Element 'Editor').matches)[0]
+        $dockedSwitcher = @((Find-Element 'Switch workspace').matches)[0]
+        Assert-True ($null -ne $dockedEditor -and $null -ne $dockedSwitcher) 'baseline editor or switcher not found'
+
+        # Park the cursor well inside the editor before collapsing so Ctrl+B starts away from the left edge.
+        Focus-App
+        [LarikWin32]::SetCursorPos([int]($dockedEditor.x + 360), [int]($dockedEditor.y + 180)) | Out-Null
+        Send-Keys 'ctrl+b'
+        Wait-Until { (Find-Element 'Switch workspace').matchCount -eq 0 } 5 | Out-Null
+
+        $collapsedEditor = @((Find-Element 'Editor').matches)[0]
+        Assert-True ($null -ne $collapsedEditor) 'editor disappeared after collapsing sidebar'
+        Assert-True ($collapsedEditor.x -lt ($dockedEditor.x - 100)) "editor did not expand left (docked=$($dockedEditor.x) collapsed=$($collapsedEditor.x))"
+
+        $trigger = @((Find-Element 'SidebarPeekTrigger').matches)[0]
+        Assert-True ($null -ne $trigger) 'the left-edge hover trigger was not found'
+
+        # A brief graze shorter than the hover delay must not flash the sidebar open.
+        Focus-App
+        [LarikWin32]::SetCursorPos([int]($trigger.x + 3), [int]($trigger.y + 140)) | Out-Null
+        Start-Sleep -Milliseconds 70
+        [LarikWin32]::SetCursorPos([int]($collapsedEditor.x + 360), [int]($collapsedEditor.y + 180)) | Out-Null
+        Start-Sleep -Milliseconds 350
+        Assert-True ((Find-Element 'Switch workspace').matchCount -eq 0) 'a brief edge graze opened the sidebar without waiting for the hover delay'
+
+        # Holding on the left edge peeks the rail as an inset floating overlay without shifting the editor.
+        Focus-App
+        [LarikWin32]::SetCursorPos([int]($trigger.x + 3), [int]($trigger.y + 140)) | Out-Null
+        $peeking = Wait-Until { (Find-Element 'Switch workspace').matchCount -gt 0 } 5
+        Assert-True $peeking 'hovering the left edge did not peek the hidden sidebar'
+
+        $peekingEditor = @((Find-Element 'Editor').matches)[0]
+        $peekingSwitcher = @((Find-Element 'Switch workspace').matches)[0]
+        Assert-True ([Math]::Abs($peekingEditor.x - $collapsedEditor.x) -le 2) "peeking shifted the editor instead of overlaying it (collapsed=$($collapsedEditor.x) peeking=$($peekingEditor.x))"
+        Assert-True ($peekingSwitcher.x -gt $dockedSwitcher.x) "overlay sidebar is not inset from the left edge (docked=$($dockedSwitcher.x) peeking=$($peekingSwitcher.x))"
+        Assert-True ($peekingSwitcher.y -gt $dockedSwitcher.y) "overlay sidebar overlapped the title bar instead of floating below it (docked=$($dockedSwitcher.y) peeking=$($peekingSwitcher.y))"
+
+        # Moving back into the editor dismisses the overlay cleanly.
+        [LarikWin32]::SetCursorPos([int]($collapsedEditor.x + 420), [int]($collapsedEditor.y + 220)) | Out-Null
+        $dismissed = Wait-Until { (Find-Element 'Switch workspace').matchCount -eq 0 } 5
+        Assert-True $dismissed 'moving the pointer away did not dismiss the overlay sidebar'
+
+        # Restore the docked sidebar for the rest of the suite.
+        Send-Keys 'ctrl+b'
+        $restored = Wait-Until { (Find-Element 'Switch workspace').matchCount -gt 0 } 5
+        Assert-True $restored 'Ctrl+B did not restore the docked sidebar'
+        $restoredEditor = @((Find-Element 'Editor').matches)[0]
+        Assert-True ([Math]::Abs($restoredEditor.x - $dockedEditor.x) -le 2) "restored sidebar did not return to docked layout (docked=$($dockedEditor.x) restored=$($restoredEditor.x))"
+    }
+
     Test-UI 'the workspace manager shows provider and identity, and hides without deleting' {
         # The provider is a fact on every switcher row, and the manager adds the saved identity.
         Click-Element 'Switch workspace'
