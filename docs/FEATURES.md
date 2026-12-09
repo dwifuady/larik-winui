@@ -85,7 +85,11 @@ what it deliberately does not do yet. Update it when behaviour changes, and keep
   **Ctrl+Tab / Ctrl+Shift+Tab** cycle the active workspace's query tabs from anywhere in the app
   (wrapping at the ends, never leaving the workspace).
   The workspace switcher spans the full rail width; the sidebar toggle lives in the title bar
-  (Ctrl+B also works). The connection state sits on one line under the workspace name with its
+  (Ctrl+B also works). While the rail is hidden, hovering the left edge of the window pauses
+  briefly (so an accidental graze does not flash it) and then floats the rail in as an
+  all-corners-rounded Acrylic overlay below the title bar without shifting the editor; moving back
+  into the content dismisses it, while open flyouts, inline renames and drag reorders hold it in
+  place. The connection state sits on one line under the workspace name with its
   single action (**Connect** / **Disconnect**) at the end of that line, so the primary action is
   beside the workspace it opens instead of in the status bar. Once connected that line also names
   the login (or **Windows authentication**); while disconnected it omits the login and keeps the

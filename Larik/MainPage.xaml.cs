@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Numerics;
 using Larik.Controls;
 using Larik.Data;
 using Larik.Data.Addons;
@@ -58,11 +59,43 @@ public sealed partial class MainPage : Page
     private Storyboard? _historyAnimation;
     private readonly Dictionary<string, List<string>> _recentObjects = new(StringComparer.Ordinal);
 
+    // Arc-style hover peek: when the rail is hidden (Ctrl+B), hovering the left edge floats it as
+    // a rounded overlay card without expanding the layout column or shifting the editor.
+    private static readonly TimeSpan SidebarPeekOpenDelay = TimeSpan.FromMilliseconds(220);
+    private static readonly TimeSpan SidebarPeekCloseDelay = TimeSpan.FromMilliseconds(180);
+    private static readonly TimeSpan SidebarPeekSuppressAfterHide = TimeSpan.FromMilliseconds(280);
+    private const double SidebarOverlayInset = 8;
+    private const double SidebarOverlayCornerRadius = 12;
+    private const float SidebarOverlayElevation = 32f;
+    private readonly DispatcherTimer _sidebarPeekOpenTimer = new() { Interval = SidebarPeekOpenDelay };
+    private readonly DispatcherTimer _sidebarPeekCloseTimer = new() { Interval = SidebarPeekCloseDelay };
+    private readonly ThemeShadow _sidebarOverlayShadow = new();
+    private Storyboard? _sidebarPeekAnimation;
+    private bool _isSidebarPeeking;
+    private bool _pointerOverPeekTrigger;
+    private bool _pointerOverSidebar;
+    private int _openSidebarFlyouts;
+    private bool _draggingSidebarItem;
+    private DateTime _suppressSidebarPeekUntil = DateTime.MinValue;
+
     public StudioViewModel ViewModel { get; } = new();
 
     public MainPage()
     {
         InitializeComponent();
+
+        _sidebarPeekOpenTimer.Tick += SidebarPeekOpenTimer_Tick;
+        _sidebarPeekCloseTimer.Tick += SidebarPeekCloseTimer_Tick;
+        _sidebarOverlayShadow.Receivers.Add(MainContentGrid);
+        _sidebarOverlayShadow.Receivers.Add(SchemaPinnedHost);
+
+        // Clicking outside a peeking sidebar dismisses it at once rather than waiting on the exit
+        // grace timer. HandledEventsToo catches clicks consumed by the editor or grid.
+        var outsidePress = new PointerEventHandler(MainContent_PointerPressed);
+        MainContentGrid.AddHandler(UIElement.PointerPressedEvent, outsidePress, handledEventsToo: true);
+        SchemaPinnedHost.AddHandler(UIElement.PointerPressedEvent, outsidePress, handledEventsToo: true);
+
+        SyncSidebarPresentation();
 
         ViewModel.DriverInstallRequested += ViewModel_DriverInstallRequested;
         ViewModel.PasswordChangeHandler = ctx => ChangePasswordPrompt.ShowAsync(XamlRoot, ctx);
@@ -194,6 +227,8 @@ public sealed partial class MainPage : Page
 
         // The caption lives inside the content column (the rail runs full height), so the page owns the drag region.
         App.Window.SetTitleBar(AppTitleBar);
+        UpdateSidebarPeekBounds();
+        SyncSidebarPresentation();
 
         ResultsGrid.PreviewWidth = ViewModel.CellPreviewWidth ?? 340;
         SyncEditorFromActiveTab();
@@ -203,11 +238,23 @@ public sealed partial class MainPage : Page
         SqlEditor.FocusEditor();
     }
 
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        base.OnNavigatedFrom(e);
+        DismissSidebarPeek(immediate: true);
+    }
+
     private void AppTitleBar_PaneToggleRequested(TitleBar sender, object args) =>
         ViewModel.ToggleSidebarCommand.Execute(null);
 
-    private void Settings_Click(object sender, RoutedEventArgs e) =>
+    private void AppTitleBar_SizeChanged(object sender, SizeChangedEventArgs e) =>
+        UpdateSidebarPeekBounds();
+
+    private void Settings_Click(object sender, RoutedEventArgs e)
+    {
+        DismissSidebarPeek(immediate: true);
         Frame.Navigate(typeof(SettingsPage), ViewModel);
+    }
 
     // ---------------------------------------------------------------- schema browser
 
@@ -279,6 +326,7 @@ public sealed partial class MainPage : Page
             return;
         }
 
+        DismissSidebarPeek(immediate: true);
         RefreshSchemaBrowsers();
         SchemaPeek.ResetSearch();
         SchemaPeekHost.Visibility = Visibility.Visible;
@@ -483,6 +531,11 @@ public sealed partial class MainPage : Page
 
         if (e.PropertyName == nameof(StudioViewModel.IsHistoryOpen))
         {
+            if (ViewModel.IsHistoryOpen)
+            {
+                DismissSidebarPeek(immediate: false);
+            }
+
             // The page can be opened by a command (the TABS header, Ctrl+Shift+H) or by the
             // segments themselves; only the command path needs the bar pushed back into place.
             ShowHistoryPage(ViewModel.IsHistoryOpen);
@@ -512,10 +565,28 @@ public sealed partial class MainPage : Page
             return;
         }
 
-        if (e.PropertyName == nameof(StudioViewModel.HasSpaces) && !ViewModel.HasSpaces)
+        if (e.PropertyName == nameof(StudioViewModel.IsSidebarOpen))
         {
-            // The welcome surface replaces the editor; a result pane left open would sit behind it.
-            HideResultsPane();
+            if (!ViewModel.IsSidebarOpen)
+            {
+                // Suppress immediate re-peeking when Ctrl+B hides the rail while the cursor happens
+                // to sit near the left edge; a deliberate hover afterwards still peeks it.
+                _suppressSidebarPeekUntil = DateTime.UtcNow + SidebarPeekSuppressAfterHide;
+            }
+
+            SyncSidebarPresentation();
+            return;
+        }
+
+        if (e.PropertyName == nameof(StudioViewModel.HasSpaces))
+        {
+            if (!ViewModel.HasSpaces)
+            {
+                // The welcome surface replaces the editor; a result pane left open would sit behind it.
+                HideResultsPane();
+            }
+
+            SyncSidebarPresentation();
         }
 
         if (e.PropertyName != nameof(StudioViewModel.ActiveSpace))
@@ -876,6 +947,373 @@ public sealed partial class MainPage : Page
 
     // ---------------------------------------------------------------- sidebar
 
+    private double SidebarPeekTopOffset => Math.Max(AppTitleBar.ActualHeight, 32);
+
+    private bool IsSidebarPeekHeld =>
+        _openSidebarFlyouts > 0
+        || _draggingSidebarItem
+        || (ViewModel.ActiveSpace?.Tabs.Any(tab => tab.IsRenaming) ?? false);
+
+    private bool CanPeekSidebar =>
+        !ViewModel.IsSidebarOpen
+        && ViewModel.HasSpaces
+        && !_newTabPaletteOpen
+        && SchemaPeekHost.Visibility != Visibility.Visible;
+
+    /// <summary>
+    /// Keeps the left-edge trigger and any active overlay card aligned cleanly below the title bar,
+    /// so the caption drag region and pane-toggle button stay unobstructed.
+    /// </summary>
+    private void UpdateSidebarPeekBounds()
+    {
+        var top = SidebarPeekTopOffset;
+        SidebarPeekTrigger.Margin = new Thickness(0, top, 0, 0);
+
+        if (_isSidebarPeeking)
+        {
+            Sidebar.Margin = new Thickness(SidebarOverlayInset, top, 0, SidebarOverlayInset);
+        }
+    }
+
+    /// <summary>
+    /// Synchronises the rail between its docked column and collapsed/peekable states. Docked mode
+    /// owns column 0; hidden mode collapses column 0 to 0 and enables the left-edge hover trigger.
+    /// </summary>
+    private void SyncSidebarPresentation()
+    {
+        _sidebarPeekOpenTimer.Stop();
+        _sidebarPeekCloseTimer.Stop();
+        _sidebarPeekAnimation?.Stop();
+        _isSidebarPeeking = false;
+        _pointerOverPeekTrigger = false;
+        _pointerOverSidebar = false;
+
+        if (ViewModel.IsSidebarOpen)
+        {
+            SidebarPeekTrigger.Visibility = Visibility.Collapsed;
+            SidebarColumn.Width = GridLength.Auto;
+            Grid.SetColumnSpan(Sidebar, 1);
+            Canvas.SetZIndex(Sidebar, 0);
+            Sidebar.Margin = new Thickness(0);
+            Sidebar.BorderThickness = new Thickness(0, 0, 1, 0);
+            Sidebar.CornerRadius = new CornerRadius(0);
+            Sidebar.Shadow = null;
+            Sidebar.Translation = Vector3.Zero;
+            SidebarOverlayBackground.Visibility = Visibility.Collapsed;
+            SidebarOverlayBorder.Visibility = Visibility.Collapsed;
+            SidebarSlide.X = 0;
+            Sidebar.Opacity = 1;
+            Sidebar.Visibility = Visibility.Visible;
+            return;
+        }
+
+        SidebarColumn.Width = new GridLength(0);
+        Grid.SetColumnSpan(Sidebar, 1);
+        Canvas.SetZIndex(Sidebar, 0);
+        Sidebar.Margin = new Thickness(0);
+        Sidebar.BorderThickness = new Thickness(0, 0, 1, 0);
+        Sidebar.CornerRadius = new CornerRadius(0);
+        Sidebar.Shadow = null;
+        Sidebar.Translation = Vector3.Zero;
+        SidebarOverlayBackground.Visibility = Visibility.Collapsed;
+        SidebarOverlayBorder.Visibility = Visibility.Collapsed;
+        SidebarSlide.X = 0;
+        Sidebar.Opacity = 1;
+        Sidebar.Visibility = Visibility.Collapsed;
+        SidebarPeekTrigger.Visibility = ViewModel.HasSpaces ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSidebarPeekBounds();
+    }
+
+    private void SidebarPeekTrigger_PointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _pointerOverPeekTrigger = true;
+        _sidebarPeekCloseTimer.Stop();
+
+        if (!CanPeekSidebar)
+        {
+            return;
+        }
+
+        if (_isSidebarPeeking)
+        {
+            return;
+        }
+
+        // If the overlay is mid-fade-out and the pointer returns, catch it smoothly without waiting.
+        if (Sidebar.Visibility == Visibility.Visible)
+        {
+            OpenSidebarPeek();
+            return;
+        }
+
+        if (DateTime.UtcNow < _suppressSidebarPeekUntil)
+        {
+            return;
+        }
+
+        _sidebarPeekOpenTimer.Stop();
+        _sidebarPeekOpenTimer.Start();
+    }
+
+    private void SidebarPeekTrigger_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        _pointerOverPeekTrigger = true;
+        _sidebarPeekCloseTimer.Stop();
+
+        if (!CanPeekSidebar || _isSidebarPeeking || _sidebarPeekOpenTimer.IsEnabled)
+        {
+            return;
+        }
+
+        if (DateTime.UtcNow < _suppressSidebarPeekUntil)
+        {
+            return;
+        }
+
+        _sidebarPeekOpenTimer.Start();
+    }
+
+    private void SidebarPeekTrigger_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _pointerOverPeekTrigger = false;
+        _sidebarPeekOpenTimer.Stop();
+        ScheduleSidebarPeekCloseIfPointerOutside();
+    }
+
+    private void Sidebar_PointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _pointerOverSidebar = true;
+        _sidebarPeekCloseTimer.Stop();
+
+        // Catch an overlay that was sliding away when the pointer moved back onto it.
+        if (!_isSidebarPeeking && !ViewModel.IsSidebarOpen && Sidebar.Visibility == Visibility.Visible)
+        {
+            OpenSidebarPeek();
+        }
+    }
+
+    private void Sidebar_PointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_pointerOverSidebar)
+        {
+            _pointerOverSidebar = true;
+            _sidebarPeekCloseTimer.Stop();
+        }
+    }
+
+    private void Sidebar_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _pointerOverSidebar = false;
+        ScheduleSidebarPeekCloseIfPointerOutside();
+    }
+
+    private void MainContent_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_isSidebarPeeking && !IsSidebarPeekHeld)
+        {
+            DismissSidebarPeek(immediate: false);
+        }
+    }
+
+    private void SidebarPeekOpenTimer_Tick(object? sender, object e)
+    {
+        _sidebarPeekOpenTimer.Stop();
+
+        if (!_pointerOverPeekTrigger || !CanPeekSidebar || _isSidebarPeeking)
+        {
+            return;
+        }
+
+        OpenSidebarPeek();
+    }
+
+    private void SidebarPeekCloseTimer_Tick(object? sender, object e)
+    {
+        _sidebarPeekCloseTimer.Stop();
+
+        if (!_isSidebarPeeking || _pointerOverSidebar || _pointerOverPeekTrigger || IsSidebarPeekHeld)
+        {
+            return;
+        }
+
+        DismissSidebarPeek(immediate: false);
+    }
+
+    private void ScheduleSidebarPeekCloseIfPointerOutside()
+    {
+        if (!_isSidebarPeeking || _pointerOverSidebar || _pointerOverPeekTrigger || IsSidebarPeekHeld)
+        {
+            return;
+        }
+
+        _sidebarPeekCloseTimer.Stop();
+        _sidebarPeekCloseTimer.Start();
+    }
+
+    /// <summary>
+    /// Shows the hidden rail as a floating, all-corners-rounded overlay without touching column 0's
+    /// collapsed width. The editor stays put underneath.
+    /// </summary>
+    private void OpenSidebarPeek()
+    {
+        if (!CanPeekSidebar)
+        {
+            return;
+        }
+
+        _sidebarPeekOpenTimer.Stop();
+        _sidebarPeekCloseTimer.Stop();
+        _sidebarPeekAnimation?.Stop();
+
+        _isSidebarPeeking = true;
+
+        var top = SidebarPeekTopOffset;
+        var radius = new CornerRadius(SidebarOverlayCornerRadius);
+        SidebarColumn.Width = new GridLength(0);
+        Grid.SetColumnSpan(Sidebar, 3);
+        Canvas.SetZIndex(Sidebar, 10);
+        Sidebar.Margin = new Thickness(SidebarOverlayInset, top, 0, SidebarOverlayInset);
+        Sidebar.BorderThickness = new Thickness(0);
+        Sidebar.CornerRadius = radius;
+        SidebarOverlayBackground.Visibility = Visibility.Visible;
+        SidebarOverlayBorder.Visibility = Visibility.Visible;
+        Sidebar.Shadow = _sidebarOverlayShadow;
+        Sidebar.Translation = new Vector3(0, 0, SidebarOverlayElevation);
+
+        var wasVisible = Sidebar.Visibility == Visibility.Visible;
+        Sidebar.Visibility = Visibility.Visible;
+
+        if (!new UISettings().AnimationsEnabled)
+        {
+            SidebarSlide.X = 0;
+            Sidebar.Opacity = 1;
+            return;
+        }
+
+        var duration = new Duration(TimeSpan.FromMilliseconds(160));
+        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        var slide = new DoubleAnimation
+        {
+            From = wasVisible ? SidebarSlide.X : -20,
+            To = 0,
+            Duration = duration,
+            EasingFunction = easing,
+        };
+        Storyboard.SetTarget(slide, SidebarSlide);
+        Storyboard.SetTargetProperty(slide, "X");
+
+        var fade = new DoubleAnimation
+        {
+            From = wasVisible ? Sidebar.Opacity : 0,
+            To = 1,
+            Duration = duration,
+            EasingFunction = easing,
+        };
+        Storyboard.SetTarget(fade, Sidebar);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var board = new Storyboard();
+        board.Children.Add(slide);
+        board.Children.Add(fade);
+        _sidebarPeekAnimation = board;
+        board.Begin();
+    }
+
+    private void DismissSidebarPeek(bool immediate)
+    {
+        _sidebarPeekOpenTimer.Stop();
+        _sidebarPeekCloseTimer.Stop();
+        _sidebarPeekAnimation?.Stop();
+
+        if (!_isSidebarPeeking)
+        {
+            if (!ViewModel.IsSidebarOpen && Sidebar.Visibility == Visibility.Visible)
+            {
+                CollapsePeekingSidebar();
+            }
+
+            return;
+        }
+
+        _isSidebarPeeking = false;
+
+        if (immediate || !new UISettings().AnimationsEnabled)
+        {
+            if (!ViewModel.IsSidebarOpen)
+            {
+                CollapsePeekingSidebar();
+            }
+
+            return;
+        }
+
+        var duration = new Duration(TimeSpan.FromMilliseconds(120));
+        var easing = new CubicEase { EasingMode = EasingMode.EaseIn };
+
+        var slide = new DoubleAnimation
+        {
+            From = SidebarSlide.X,
+            To = -16,
+            Duration = duration,
+            EasingFunction = easing,
+        };
+        Storyboard.SetTarget(slide, SidebarSlide);
+        Storyboard.SetTargetProperty(slide, "X");
+
+        var fade = new DoubleAnimation
+        {
+            From = Sidebar.Opacity,
+            To = 0,
+            Duration = duration,
+            EasingFunction = easing,
+        };
+        Storyboard.SetTarget(fade, Sidebar);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var board = new Storyboard();
+        board.Children.Add(slide);
+        board.Children.Add(fade);
+        board.Completed += (_, _) =>
+        {
+            if (!_isSidebarPeeking && !ViewModel.IsSidebarOpen)
+            {
+                CollapsePeekingSidebar();
+            }
+        };
+
+        _sidebarPeekAnimation = board;
+        board.Begin();
+    }
+
+    private void CollapsePeekingSidebar()
+    {
+        Sidebar.Visibility = Visibility.Collapsed;
+        Grid.SetColumnSpan(Sidebar, 1);
+        Canvas.SetZIndex(Sidebar, 0);
+        Sidebar.Margin = new Thickness(0);
+        Sidebar.BorderThickness = new Thickness(0, 0, 1, 0);
+        Sidebar.CornerRadius = new CornerRadius(0);
+        Sidebar.Shadow = null;
+        Sidebar.Translation = Vector3.Zero;
+        SidebarOverlayBackground.Visibility = Visibility.Collapsed;
+        SidebarOverlayBorder.Visibility = Visibility.Collapsed;
+        SidebarSlide.X = 0;
+        Sidebar.Opacity = 1;
+    }
+
+    private void SidebarFlyout_Opened(object? sender, object e)
+    {
+        _openSidebarFlyouts++;
+        _sidebarPeekCloseTimer.Stop();
+    }
+
+    private void SidebarFlyout_Closed(object? sender, object e)
+    {
+        _openSidebarFlyouts = Math.Max(0, _openSidebarFlyouts - 1);
+        ScheduleSidebarPeekCloseIfPointerOutside();
+    }
+
     private void TabsList_ItemClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is TabViewModel tab)
@@ -941,6 +1379,8 @@ public sealed partial class MainPage : Page
         }
 
         var flyout = new MenuFlyout();
+        flyout.Opened += SidebarFlyout_Opened;
+        flyout.Closed += SidebarFlyout_Closed;
 
         var rename = new MenuFlyoutItem
         {
@@ -1071,6 +1511,8 @@ public sealed partial class MainPage : Page
         }
 
         var flyout = new MenuFlyout();
+        flyout.Opened += SidebarFlyout_Opened;
+        flyout.Closed += SidebarFlyout_Closed;
 
         var rename = new MenuFlyoutItem
         {
@@ -1255,6 +1697,7 @@ public sealed partial class MainPage : Page
 
         tab.EndRename();
         ViewModel.RenameTab(tab, text);
+        ScheduleSidebarPeekCloseIfPointerOutside();
     }
 
     private void CancelInlineRename(TabViewModel tab)
@@ -1266,6 +1709,7 @@ public sealed partial class MainPage : Page
 
         tab.EndRename();
         ViewModel.StatusText = "Rename cancelled";
+        ScheduleSidebarPeekCloseIfPointerOutside();
     }
 
     private static T? FindDescendant<T>(DependencyObject root, string name)
@@ -1423,12 +1867,20 @@ public sealed partial class MainPage : Page
     }
 
     /// <summary>The ListView already reordered the rail mirror; persist the same order on the space.</summary>
-    private void TabsList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args) =>
+    private void TabsList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        _draggingSidebarItem = false;
         ViewModel.SyncRailOrder(pinnedBand: false);
+        ScheduleSidebarPeekCloseIfPointerOutside();
+    }
 
     /// <summary>Pinned and normal sections share the same model; only the band differs.</summary>
-    private void PinnedTabsList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args) =>
+    private void PinnedTabsList_DragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        _draggingSidebarItem = false;
         ViewModel.SyncRailOrder(pinnedBand: true);
+        ScheduleSidebarPeekCloseIfPointerOutside();
+    }
 
     /// <summary>
     /// Headers are not draggable. A tab crossing one during a reorder is how it joins that group,
@@ -1439,7 +1891,11 @@ public sealed partial class MainPage : Page
         if (args.Items.Any(item => item is TabGroupViewModel))
         {
             args.Cancel = true;
+            return;
         }
+
+        _draggingSidebarItem = true;
+        _sidebarPeekCloseTimer.Stop();
     }
 
     private void GroupHeader_Click(object sender, RoutedEventArgs e)
@@ -1489,6 +1945,12 @@ public sealed partial class MainPage : Page
             Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft,
             ShouldConstrainToRootBounds = true,
         };
+
+        if (ReferenceEquals(anchor, SpaceSwitcherButton))
+        {
+            flyout.Opened += SidebarFlyout_Opened;
+            flyout.Closed += SidebarFlyout_Closed;
+        }
 
         if (ViewModel.ActiveSpace is { } active)
         {
@@ -3210,6 +3672,8 @@ public sealed partial class MainPage : Page
         {
             return;
         }
+
+        DismissSidebarPeek(immediate: true);
 
         var preferred = ViewModel.ActiveTab?.Database ?? space.PreferredDatabase;
         _paletteDatabases = DatabaseInfo
